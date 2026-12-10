@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MOTHER AI</title>
+  <script>document.documentElement.dataset.theme = localStorage.getItem("theme") || "dark";</script>
+  <link rel="stylesheet" href="/static/css/style.css">
+  <meta name="csrf" content="{{ csrf }}">
+</head>
+<body data-name="{{ user.name }}" data-avatar="{{ user.avatar or '' }}">
+  <div class="app">
+    <aside class="side" id="side">
+      <b class="logo">💜 MOTHER AI</b>
+      <nav class="nav" id="nav">
+        <a data-v="home" href="#home"><span class="nav-ic">🏠</span><span>Dashboard</span></a>
+        <a data-v="mother" href="#mother"><span class="nav-ic">💜</span><span>Mother Chat</span></a>
+        <a data-v="tutor" href="#tutor"><span class="nav-ic">📚</span><span>Study Tutor</span></a>
+        <a data-v="career" href="#career"><span class="nav-ic">🚀</span><span>Career</span></a>
+        <a data-v="coding" href="#coding"><span class="nav-ic">💻</span><span>Coding</span></a>
+        <a data-v="notes" href="#notes"><span class="nav-ic">📝</span><span>Notes</span></a>
+        <a data-v="quiz" href="#quiz"><span class="nav-ic">🧠</span><span>Quiz</span></a>
+        <a data-v="planner" href="#planner"><span class="nav-ic">📅</span><span>Planner</span></a>
+        <a data-v="voice" href="#voice"><span class="nav-ic">🎙️</span><span>Voice</span></a>
+        <a data-v="profile" href="#profile"><span class="nav-ic">👤</span><span>Profile</span></a>
+        <a data-v="settings" href="#settings"><span class="nav-ic">⚙️</span><span>Settings</span></a>
+      </nav>
+      <button class="btn ghost" id="logout">Log out</button>
+    </aside>
+
+    <div class="main">
+      <div class="row bar">
+        <button class="btn ghost menu" id="menu" aria-label="Menu">☰</button>
+        <span class="sp"></span>
+        <a class="avatar-chip" href="#profile" id="top-av" title="Profile"></a>
+        <button class="btn ghost" id="theme" aria-label="Toggle theme">🌓</button>
+        <button class="btn ghost" id="bell" aria-label="Notifications">🔔<span id="badge"></span></button>
+      </div>
+
+      <div class="card hide" id="notifs"></div>
+      <main id="view"></main>
+    </div>
+  </div>
+
+  <script src="/static/js/script.js"></script>
+  <script src="/static/js/features.js"></script>
+  <script src="/static/js/voice.js"></script>
+</body>
+</html>

@@ -1,0 +1,586 @@
+import collections
+import functools
+import hashlib
+import json
+import os
+import re
+import secrets
+import sqlite3
+import time
+from datetime import date
+
+import requests
+from dotenv import load_dotenv
+from flask import Flask, abort, jsonify, redirect, render_template, request, session, url_for
+from werkzeug.security import check_password_hash, generate_password_hash
+
+from database import get_db, init_db
+
+load_dotenv(override=True)
+app = Flask(__name__)
+app.secret_key = os.getenv("SECRET_KEY") or secrets.token_hex(32)
+app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax", PERMANENT_SESSION_LIFETIME=7 * 86400)
+API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash").strip() or "gemini-3.5-flash"
+FALLBACK_MODELS = ("gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-flash-latest")
+EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+AVATAR_DIR = os.path.join(app.root_path, "static", "images", "avatars")
+AVATAR_PREFIX = "/static/images/avatars/"
+MAX_AVATAR_BYTES = 2 * 1024 * 1024
+
+BASE = ("You are MOTHER AI, a warm, wise, caring virtual mother who guides her son. Be encouraging, respectful and honest. "
+        "You are an AI and not a replacement for real family, teachers or professionals. If the user seems in serious distress or danger, "
+        "respond with care and encourage them to reach a trusted adult, local emergency number or a helpline. ")
+PROMPTS = {
+    "mother": BASE + "Give supportive, practical life advice and answer general questions.",
+    "tutor": BASE + "Act as a patient teacher of Python, Java, C, C++, HTML, CSS, JavaScript and SQL. Use beginner-friendly language, "
+             "short definitions, small example programs in code blocks, step-by-step explanations, and practice questions when asked.",
+    "career": BASE + "Act as a career counsellor: suggest career paths, learning roadmaps, resume help, interview questions, skills and courses.",
+    "coding": BASE + "Act as a coding mentor: write correct code in code blocks, debug errors, explain code line by line, solve DSA problems "
+              "with optimized solutions and time/space complexity. Do not claim to have run the code.",
+    "voice": BASE + "You are speaking aloud. Reply in 1-4 short spoken sentences of plain text: no markdown, no lists, no code blocks, no emojis.",
+}
+
+
+class AIError(Exception):
+    pass
+
+
+def _gemini_error_msg(r, model_name):
+    """Build an accurate user-facing error message from a failed Gemini response."""
+    msg = ""
+    try:
+        msg = r.json().get("error", {}).get("message", "")
+    except ValueError:
+        pass
+    if r.status_code in (401, 403) or (r.status_code == 400 and "api key" in msg.lower()):
+        return "Invalid Gemini API key. Check GEMINI_API_KEY in your .env file."
+    if r.status_code == 404:
+        return f"Gemini model '{model_name}' was not found. Check GEMINI_MODEL in your .env file."
+    if r.status_code == 429:
+        return "Gemini rate limit reached. Wait a moment and try again."
+    if r.status_code == 503:
+        return "Gemini is currently experiencing high demand. Please try again in a moment."
+    return f"Gemini error {r.status_code}: {msg}" if msg else f"Gemini error {r.status_code}."
+
+
+def gemini(system, contents, json_mode=False):
+    if not API_KEY:
+        raise AIError("Gemini API key is not set. Add GEMINI_API_KEY to your .env file and restart the server.")
+    body = {"system_instruction": {"parts": [{"text": system}]}, "contents": contents}
+    if json_mode:
+        body["generationConfig"] = {"responseMimeType": "application/json"}
+
+    models = list(dict.fromkeys([MODEL, *FALLBACK_MODELS]))
+    r = None
+    last_model = MODEL
+    for idx, model_name in enumerate(models):
+        last_model = model_name
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+        for attempt in range(2):
+            try:
+                r = requests.post(url, headers={"x-goog-api-key": API_KEY}, json=body, timeout=45)
+            except requests.RequestException:
+                if attempt:
+                    raise AIError("Could not reach Gemini. Check your internet connection.")
+                continue
+            if r.status_code == 200:
+                try:
+                    return r.json()["candidates"][0]["content"]["parts"][0]["text"]
+                except (KeyError, IndexError, ValueError):
+                    raise AIError("Gemini returned no answer (it may have been blocked). Try rephrasing.")
+            if r.status_code in (429, 500, 503) and attempt == 0:
+                time.sleep(1)
+                continue
+            break
+        # Retry with a fallback model only on transient capacity/server errors (not auth errors)
+        if r is not None and r.status_code in (429, 500, 503) and idx < len(models) - 1:
+            continue
+        break
+    raise AIError(_gemini_error_msg(r, last_model))
+
+
+def q(sql, args=(), one=False):
+    db = get_db()
+    rows = [dict(r) for r in db.execute(sql, args).fetchall()]
+    db.close()
+    return (rows[0] if rows else None) if one else rows
+
+
+def x(sql, args=()):
+    db = get_db()
+    cur = db.execute(sql, args)
+    db.commit()
+    last = cur.lastrowid
+    db.close()
+    return last
+
+
+def clean(v, n):
+    return str(v or "").strip()[:n]
+
+
+hits = collections.defaultdict(list)
+
+
+def limited(key, n=20):
+    now = time.time()
+    hits[key] = [t for t in hits[key] if now - t < 60]
+    if len(hits[key]) >= n:
+        return True
+    hits[key].append(now)
+    return False
+
+
+def login_required(f):
+    @functools.wraps(f)
+    def wrapper(*a, **k):
+        if "uid" not in session:
+            if request.path.startswith("/api/"):
+                return jsonify(error="Please log in again."), 401
+            return redirect(url_for("login"))
+        return f(*a, **k)
+    return wrapper
+
+
+@app.before_request
+def csrf():
+    if "csrf" not in session:
+        session["csrf"] = secrets.token_hex(16)
+    if request.method in ("POST", "PUT", "DELETE"):
+        t = request.headers.get("X-CSRF") or request.form.get("csrf") or ""
+        if not secrets.compare_digest(t, session["csrf"]):
+            if request.path.startswith("/api/"):
+                return jsonify(error="Session expired. Refresh the page."), 400
+            abort(400)
+
+
+@app.context_processor
+def inject():
+    return {"csrf": session.get("csrf", "")}
+
+
+# ---------- pages & auth ----------
+@app.route("/")
+def index():
+    return render_template("index.html")
+
+
+@app.route("/register", methods=["GET", "POST"])
+def register():
+    err = None
+    if request.method == "POST":
+        name, email, pw = clean(request.form.get("name"), 60), clean(request.form.get("email"), 120).lower(), request.form.get("password", "")
+        if not name or not EMAIL.match(email):
+            err = "Enter your name and a valid email address."
+        elif len(pw) < 8:
+            err = "Password must be at least 8 characters."
+        else:
+            try:
+                uid = x("INSERT INTO users(name,email,password_hash) VALUES(?,?,?)", (name, email, generate_password_hash(pw)))
+                session.clear()
+                session["uid"] = uid
+                session.permanent = True
+                return redirect(url_for("dashboard"))
+            except sqlite3.IntegrityError:
+                err = "That email is already registered."
+    return render_template("register.html", error=err)
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    err = None
+    if request.method == "POST":
+        if limited("ip" + str(request.remote_addr), 10):
+            return render_template("login.html", mode="login", error="Too many attempts. Wait a minute."), 429
+        u = q("SELECT * FROM users WHERE email=?", (clean(request.form.get("email"), 120).lower(),), one=True)
+        if u and check_password_hash(u["password_hash"], request.form.get("password", "")):
+            session.clear()
+            session["uid"] = u["id"]
+            session.permanent = True
+            return redirect(url_for("dashboard"))
+        err = "Incorrect email or password."
+    return render_template("login.html", mode="login", error=err)
+
+
+@app.route("/logout", methods=["POST"])
+def logout():
+    session.clear()
+    return jsonify(ok=True)
+
+
+@app.route("/forgot", methods=["GET", "POST"])
+def forgot():
+    msg = None
+    if request.method == "POST":
+        u = q("SELECT id,email FROM users WHERE email=?", (clean(request.form.get("email"), 120).lower(),), one=True)
+        if u:
+            tok = secrets.token_urlsafe(32)
+            x("INSERT INTO resets(token_hash,user_id,expires) VALUES(?,?,?)", (hashlib.sha256(tok.encode()).hexdigest(), u["id"], time.time() + 1800))
+            print(f"\n[PASSWORD RESET] Link for {u['email']}: {request.host_url}reset/{tok}\n", flush=True)
+        msg = "If that email is registered, a reset link was printed in the server terminal (no email service is configured)."
+    return render_template("login.html", mode="forgot", message=msg)
+
+
+@app.route("/reset/<tok>", methods=["GET", "POST"])
+def reset(tok):
+    h = hashlib.sha256(tok.encode()).hexdigest()
+    r = q("SELECT * FROM resets WHERE token_hash=? AND used=0 AND expires>?", (h, time.time()), one=True)
+    if not r:
+        return render_template("login.html", mode="login", error="This reset link is invalid or expired."), 400
+    if request.method == "POST":
+        pw = request.form.get("password", "")
+        if len(pw) < 8:
+            return render_template("login.html", mode="reset", error="Password must be at least 8 characters.")
+        x("UPDATE users SET password_hash=? WHERE id=?", (generate_password_hash(pw), r["user_id"]))
+        x("UPDATE resets SET used=1 WHERE token_hash=?", (h,))
+        return render_template("login.html", mode="login", message="Password updated. Please log in.")
+    return render_template("login.html", mode="reset")
+
+
+@app.route("/dashboard")
+@login_required
+def dashboard():
+    return render_template("dashboard.html", user=q("SELECT name,email,avatar FROM users WHERE id=?", (session["uid"],), one=True))
+
+
+# ---------- AI chat ----------
+@app.route("/api/chat", methods=["POST"])
+@login_required
+def chat():
+    d, uid = request.get_json(silent=True) or {}, session["uid"]
+    feat, msg, cid = d.get("feature"), clean(d.get("message"), 4000), d.get("conversation_id")
+    if feat not in PROMPTS or not msg:
+        return jsonify(error="Please type a message."), 400
+    if limited(uid):
+        return jsonify(error="Too many requests. Wait a minute and try again."), 429
+    hist = []
+    if cid:
+        if not q("SELECT id FROM conversations WHERE id=? AND user_id=? AND feature=?", (cid, uid, feat), one=True):
+            return jsonify(error="Conversation not found."), 404
+        hist = q("SELECT role,content FROM messages WHERE conv_id=? ORDER BY id DESC LIMIT 20", (cid,))[::-1]
+    contents = [{"role": m["role"], "parts": [{"text": m["content"]}]} for m in hist] + [{"role": "user", "parts": [{"text": msg}]}]
+    u = q("SELECT name,goal FROM users WHERE id=?", (uid,), one=True)
+    ctx = f" The user's name is {u['name']}." + (f" Their goal: {u['goal']}." if u["goal"] else "")
+    try:
+        reply = gemini(PROMPTS[feat] + ctx, contents)
+    except AIError as e:
+        return jsonify(error=str(e)), 502
+    if not cid:
+        cid = x("INSERT INTO conversations(user_id,feature,title) VALUES(?,?,?)", (uid, feat, msg[:50]))
+    x("INSERT INTO messages(conv_id,role,content) VALUES(?,?,?)", (cid, "user", msg))
+    x("INSERT INTO messages(conv_id,role,content) VALUES(?,?,?)", (cid, "model", reply))
+    return jsonify(reply=reply, conversation_id=cid)
+
+
+@app.route("/api/conversations")
+@login_required
+def conv_list():
+    return jsonify(q("SELECT id,title FROM conversations WHERE user_id=? AND feature=? ORDER BY id DESC LIMIT 30",
+                     (session["uid"], request.args.get("feature", ""))))
+
+
+@app.route("/api/conversations/<int:cid>", methods=["GET", "DELETE"])
+@login_required
+def conv_one(cid):
+    if not q("SELECT id FROM conversations WHERE id=? AND user_id=?", (cid, session["uid"]), one=True):
+        return jsonify(error="Conversation not found."), 404
+    if request.method == "DELETE":
+        x("DELETE FROM conversations WHERE id=?", (cid,))
+        return jsonify(ok=True)
+    return jsonify(q("SELECT role,content FROM messages WHERE conv_id=? ORDER BY id", (cid,)))
+
+
+# ---------- notes ----------
+STYLES = {"short": "concise bullet-point notes", "detailed": "detailed, well-organized notes with headings and examples",
+          "summary": "a clear summary of the following text", "exam": "15 important examination questions with brief model answers"}
+
+
+@app.route("/api/notes/generate", methods=["POST"])
+@login_required
+def notes_gen():
+    d = request.get_json(silent=True) or {}
+    text, style = clean(d.get("text"), 6000), d.get("style")
+    if not text or style not in STYLES:
+        return jsonify(error="Enter a topic or text and choose a style."), 400
+    if limited(session["uid"]):
+        return jsonify(error="Too many requests. Wait a minute."), 429
+    try:
+        return jsonify(content=gemini(BASE, [{"role": "user", "parts": [{"text": f"Write {STYLES[style]} for: {text}"}]}]))
+    except AIError as e:
+        return jsonify(error=str(e)), 502
+
+
+@app.route("/api/notes", methods=["GET", "POST"])
+@login_required
+def notes():
+    uid = session["uid"]
+    if request.method == "POST":
+        d = request.get_json(silent=True) or {}
+        title, content = clean(d.get("title"), 100), clean(d.get("content"), 20000)
+        if not title or not content:
+            return jsonify(error="A title and content are required."), 400
+        return jsonify(id=x("INSERT INTO notes(user_id,title,content) VALUES(?,?,?)", (uid, title, content)))
+    return jsonify(q("SELECT id,title,content FROM notes WHERE user_id=? ORDER BY id DESC", (uid,)))
+
+
+@app.route("/api/notes/<int:nid>", methods=["DELETE"])
+@login_required
+def note_del(nid):
+    x("DELETE FROM notes WHERE id=? AND user_id=?", (nid, session["uid"]))
+    return jsonify(ok=True)
+
+
+# ---------- quiz ----------
+def valid_quiz(data):
+    return isinstance(data, list) and data and all(
+        isinstance(i, dict) and isinstance(i.get("q"), str) and isinstance(i.get("options"), list) and len(i["options"]) == 4
+        and isinstance(i.get("answer"), int) and 0 <= i["answer"] <= 3 for i in data)
+
+
+@app.route("/api/quiz/generate", methods=["POST"])
+@login_required
+def quiz_gen():
+    d = request.get_json(silent=True) or {}
+    topic, diff = clean(d.get("topic"), 200), d.get("difficulty")
+    try:
+        n = max(3, min(10, int(d.get("count", 5))))
+    except (TypeError, ValueError):
+        n = 5
+    if not topic or diff not in ("easy", "medium", "hard"):
+        return jsonify(error="Enter a topic and choose a difficulty."), 400
+    if limited(session["uid"]):
+        return jsonify(error="Too many requests. Wait a minute."), 429
+    prompt = (f'Create {n} {diff} multiple-choice questions about "{topic}". Return ONLY a JSON array like '
+              '[{"q":"question","options":["a","b","c","d"],"answer":0,"explanation":"why"}] with exactly 4 options and answer as the 0-based index.')
+    for _ in range(2):
+        try:
+            data = json.loads(gemini(BASE, [{"role": "user", "parts": [{"text": prompt}]}], json_mode=True))
+        except AIError as e:
+            return jsonify(error=str(e)), 502
+        except ValueError:
+            continue
+        if valid_quiz(data):
+            return jsonify(questions=data)
+    return jsonify(error="The AI returned an unreadable quiz. Please try again."), 502
+
+
+@app.route("/api/quiz/result", methods=["POST"])
+@login_required
+def quiz_result():
+    d = request.get_json(silent=True) or {}
+    try:
+        score, total = int(d.get("score")), int(d.get("total"))
+    except (TypeError, ValueError):
+        return jsonify(error="Invalid result."), 400
+    if not (0 <= score <= total <= 10):
+        return jsonify(error="Invalid result."), 400
+    x("INSERT INTO quiz_results(user_id,topic,difficulty,score,total) VALUES(?,?,?,?,?)",
+      (session["uid"], clean(d.get("topic"), 200), clean(d.get("difficulty"), 10), score, total))
+    return jsonify(ok=True)
+
+
+# ---------- planner ----------
+def valid_day(s):
+    try:
+        return date.fromisoformat(s).isoformat()
+    except (TypeError, ValueError):
+        return None
+
+
+@app.route("/api/tasks", methods=["GET", "POST"])
+@login_required
+def tasks():
+    uid = session["uid"]
+    if request.method == "POST":
+        d = request.get_json(silent=True) or {}
+        title, day = clean(d.get("title"), 200), valid_day(d.get("day"))
+        if not title or not day:
+            return jsonify(error="Enter a task and a valid date."), 400
+        return jsonify(id=x("INSERT INTO tasks(user_id,title,day) VALUES(?,?,?)", (uid, title, day)))
+    day = valid_day(request.args.get("day"))
+    if not day:
+        return jsonify(error="Invalid date."), 400
+    return jsonify(q("SELECT id,title,done FROM tasks WHERE user_id=? AND day=? ORDER BY id", (uid, day)))
+
+
+@app.route("/api/tasks/<int:tid>", methods=["PUT", "DELETE"])
+@login_required
+def task_one(tid):
+    uid = session["uid"]
+    if request.method == "DELETE":
+        x("DELETE FROM tasks WHERE id=? AND user_id=?", (tid, uid))
+        return jsonify(ok=True)
+    d = request.get_json(silent=True) or {}
+    if "done" in d:
+        x("UPDATE tasks SET done=? WHERE id=? AND user_id=?", (1 if d["done"] else 0, tid, uid))
+    if clean(d.get("title"), 200):
+        x("UPDATE tasks SET title=? WHERE id=? AND user_id=?", (clean(d["title"], 200), tid, uid))
+    return jsonify(ok=True)
+
+
+# ---------- stats, profile, settings ----------
+@app.route("/api/stats")
+@login_required
+def stats():
+    uid, day = session["uid"], valid_day(request.args.get("day")) or date.today().isoformat()
+    t = q("SELECT COUNT(*) total, COALESCE(SUM(done),0) done FROM tasks WHERE user_id=? AND day=?", (uid, day), one=True)
+    qz = q("SELECT COUNT(*) n, COALESCE(SUM(score),0) s, COALESCE(SUM(total),0) t FROM quiz_results WHERE user_id=?", (uid,), one=True)
+    recent = q("""SELECT text FROM (
+        SELECT 'Chat: '||title AS text, created_at FROM conversations WHERE user_id=?1
+        UNION ALL SELECT 'Note: '||title, created_at FROM notes WHERE user_id=?1
+        UNION ALL SELECT 'Quiz: '||topic||' ('||score||'/'||total||')', created_at FROM quiz_results WHERE user_id=?1)
+        ORDER BY created_at DESC LIMIT 6""", (uid,))
+    return jsonify(tasks_total=t["total"], tasks_done=t["done"], quizzes=qz["n"], quiz_avg=round(100 * qz["s"] / qz["t"]) if qz["t"] else None,
+                   notes=q("SELECT COUNT(*) n FROM notes WHERE user_id=?", (uid,), one=True)["n"],
+                   goal=q("SELECT goal FROM users WHERE id=?", (uid,), one=True)["goal"], recent=[r["text"] for r in recent])
+
+
+def detect_image_ext(data):
+    """Return a safe image extension if data matches PNG, JPEG, GIF, or WEBP."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    return None
+
+
+def remove_avatar_file(avatar_url):
+    """Delete a stored user avatar file if it lives inside AVATAR_DIR."""
+    if not avatar_url or not avatar_url.startswith(AVATAR_PREFIX):
+        return
+    name = os.path.basename(avatar_url)
+    path = os.path.join(AVATAR_DIR, name)
+    if os.path.isfile(path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+@app.route("/api/profile", methods=["GET", "PUT"])
+@login_required
+def profile():
+    uid = session["uid"]
+    if request.method == "PUT":
+        d = request.get_json(silent=True) or {}
+        name = clean(d.get("name"), 60)
+        if not name:
+            return jsonify(error="Name cannot be empty."), 400
+        x("UPDATE users SET name=?,bio=?,goal=? WHERE id=?", (name, clean(d.get("bio"), 300), clean(d.get("goal"), 200), uid))
+    return jsonify(q("SELECT name,email,bio,goal,avatar FROM users WHERE id=?", (uid,), one=True))
+
+
+@app.route("/api/profile/avatar", methods=["POST", "DELETE"])
+@login_required
+def profile_avatar():
+    uid = session["uid"]
+    u = q("SELECT avatar FROM users WHERE id=?", (uid,), one=True)
+    if request.method == "DELETE":
+        if u and u["avatar"]:
+            remove_avatar_file(u["avatar"])
+            x("UPDATE users SET avatar='' WHERE id=?", (uid,))
+        return jsonify(avatar="")
+
+    f = request.files.get("avatar")
+    if not f or not f.filename:
+        return jsonify(error="Choose an image file first."), 400
+    data = f.read(MAX_AVATAR_BYTES + 1)
+    if not data:
+        return jsonify(error="Uploaded file is empty."), 400
+    if len(data) > MAX_AVATAR_BYTES:
+        return jsonify(error="Image must be 2 MB or smaller."), 400
+    ext = detect_image_ext(data)
+    if not ext:
+        return jsonify(error="Only PNG, JPG, GIF, or WEBP images are supported."), 400
+
+    os.makedirs(AVATAR_DIR, exist_ok=True)
+    filename = f"{uid}_{secrets.token_hex(8)}.{ext}"
+    with open(os.path.join(AVATAR_DIR, filename), "wb") as out:
+        out.write(data)
+    if u and u["avatar"]:
+        remove_avatar_file(u["avatar"])
+    avatar_url = AVATAR_PREFIX + filename
+    x("UPDATE users SET avatar=? WHERE id=?", (avatar_url, uid))
+    return jsonify(avatar=avatar_url)
+
+
+@app.route("/api/friends", methods=["GET", "POST"])
+@login_required
+def friends():
+    uid = session["uid"]
+    if request.method == "POST":
+        d = request.get_json(silent=True) or {}
+        name = clean(d.get("name"), 60)
+        contact = clean(d.get("contact"), 120)
+        channel = d.get("channel") if d.get("channel") in ("inapp", "whatsapp", "email") else "inapp"
+        if not name:
+            return jsonify(error="Enter your friend's name."), 400
+        fid = x("INSERT INTO friends(user_id,name,contact,channel) VALUES(?,?,?,?)", (uid, name, contact, channel))
+        return jsonify(id=fid, name=name, contact=contact, channel=channel)
+    return jsonify(q("SELECT id,name,contact,channel FROM friends WHERE user_id=? ORDER BY name COLLATE NOCASE", (uid,)))
+
+
+@app.route("/api/friends/<int:fid>", methods=["DELETE"])
+@login_required
+def friend_del(fid):
+    x("DELETE FROM friends WHERE id=? AND user_id=?", (fid, session["uid"]))
+    return jsonify(ok=True)
+
+
+@app.route("/api/friend-messages", methods=["GET", "POST"])
+@login_required
+def friend_messages():
+    uid = session["uid"]
+    if request.method == "POST":
+        d = request.get_json(silent=True) or {}
+        recipient = clean(d.get("recipient"), 60)
+        msg = clean(d.get("message"), 1000)
+        if not recipient or not msg:
+            return jsonify(error="Enter both a friend name and a message."), 400
+        match = q("SELECT name,contact,channel FROM friends WHERE user_id=? AND LOWER(name)=LOWER(?)", (uid, recipient), one=True)
+        contact = clean(d.get("contact"), 120) or (match["contact"] if match else "")
+        req_ch = d.get("channel")
+        channel = req_ch if req_ch in ("inapp", "whatsapp", "email") else (match["channel"] if match else "inapp")
+        rname = match["name"] if match else recipient
+        mid = x("INSERT INTO friend_messages(user_id,recipient_name,contact,message,channel) VALUES(?,?,?,?,?)",
+                (uid, rname, contact, msg, channel))
+        return jsonify(id=mid, recipient_name=rname, contact=contact, message=msg, channel=channel)
+
+    me = q("SELECT email FROM users WHERE id=?", (uid,), one=True)
+    my_email = (me["email"] if me else "").lower()
+    sent = q("""SELECT id, recipient_name, contact, message, channel, created_at, 'sent' AS direction, '' AS sender_name
+                FROM friend_messages WHERE user_id=? ORDER BY id DESC LIMIT 20""", (uid,))
+    inbox = q("""SELECT fm.id, fm.recipient_name, fm.contact, fm.message, fm.channel, fm.created_at, 'received' AS direction, u.name AS sender_name
+                 FROM friend_messages fm JOIN users u ON u.id = fm.user_id
+                 WHERE LOWER(fm.contact)=? AND fm.user_id!=? ORDER BY fm.id DESC LIMIT 20""", (my_email, uid)) if my_email else []
+    combined = sorted(sent + inbox, key=lambda r: (r["created_at"], r["id"]), reverse=True)[:25]
+    return jsonify(combined)
+
+
+@app.route("/api/history", methods=["DELETE"])
+@login_required
+def clear_history():
+    x("DELETE FROM conversations WHERE user_id=?", (session["uid"],))
+    return jsonify(ok=True)
+
+
+@app.route("/api/account", methods=["DELETE"])
+@login_required
+def delete_account():
+    uid = session["uid"]
+    u = q("SELECT avatar FROM users WHERE id=?", (uid,), one=True)
+    if u and u["avatar"]:
+        remove_avatar_file(u["avatar"])
+    x("DELETE FROM users WHERE id=?", (uid,))
+    session.clear()
+    return jsonify(ok=True)
+
+
+init_db()
+if __name__ == "__main__":
+    app.run(host="127.0.0.1", port=5000, debug=False)

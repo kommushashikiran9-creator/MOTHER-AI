@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MOTHER AI</title>
+  <script>document.documentElement.dataset.theme = localStorage.getItem("theme") || "dark";</script>
+  <link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body class="authbody">
+  <form class="card auth" method="post" {% if mode != 'reset' %}action="/{{ mode }}"{% endif %}>
+    <h2>💜 {% if mode == 'forgot' %}Reset password{% elif mode == 'reset' %}Choose a new password{% else %}Welcome back{% endif %}</h2>
+
+    {% if error %}
+      <p class="err alert">{{ error }}</p>
+    {% endif %}
+    {% if message %}
+      <p class="ok alert">{{ message }}</p>
+    {% endif %}
+
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+
+    {% if mode != 'reset' %}
+      <div class="field">
+        <label for="email">Email</label>
+        <input id="email" name="email" type="email" required>
+      </div>
+    {% endif %}
+
+    {% if mode != 'forgot' %}
+      <div class="field">
+        <label for="password">{% if mode == 'reset' %}New password{% else %}Password{% endif %}</label>
+        <input id="password" name="password" type="password" required minlength="{% if mode == 'reset' %}8{% else %}1{% endif %}">
+      </div>
+    {% endif %}
+
+    <button class="btn" style="width:100%">
+      {% if mode == 'forgot' %}Get reset link{% elif mode == 'reset' %}Save password{% else %}Log in{% endif %}
+    </button>
+
+    <p class="mut auth-foot">
+      <a href="/forgot"><u>Forgot password?</u></a> · <a href="/register"><u>Create account</u></a>
+    </p>
+  </form>
+</body>
+</html>
