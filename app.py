@@ -6,7 +6,6 @@ import json
 import os
 import re
 import secrets
-import sqlite3
 import time
 from datetime import date
 
@@ -15,9 +14,9 @@ from dotenv import load_dotenv
 from flask import Flask, abort, jsonify, redirect, render_template, request, session, url_for
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from database import get_db, init_db
-
 load_dotenv(override=True)
+from database import IntegrityError, init_db, q, x  # noqa: E402
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 IS_VERCEL = bool(os.getenv("VERCEL"))
 app = Flask(
@@ -129,22 +128,6 @@ def gemini(system, contents, json_mode=False):
     raise AIError(_gemini_error_msg(r, last_model))
 
 
-def q(sql, args=(), one=False):
-    db = get_db()
-    rows = [dict(r) for r in db.execute(sql, args).fetchall()]
-    db.close()
-    return (rows[0] if rows else None) if one else rows
-
-
-def x(sql, args=()):
-    db = get_db()
-    cur = db.execute(sql, args)
-    db.commit()
-    last = cur.lastrowid
-    db.close()
-    return last
-
-
 def clean(v, n):
     return str(v or "").strip()[:n]
 
@@ -164,7 +147,9 @@ def limited(key, n=20):
 def login_required(f):
     @functools.wraps(f)
     def wrapper(*a, **k):
-        if "uid" not in session:
+        uid = session.get("uid")
+        if not uid or not q("SELECT id FROM users WHERE id=?", (uid,), one=True):
+            session.clear()
             if request.path.startswith("/api/"):
                 return jsonify(error="Please log in again."), 401
             return redirect(url_for("login"))
@@ -211,7 +196,7 @@ def register():
                 session["uid"] = uid
                 session.permanent = True
                 return redirect(url_for("dashboard"))
-            except sqlite3.IntegrityError:
+            except IntegrityError:
                 err = "That email is already registered."
     return render_template("register.html", error=err)
 
@@ -456,10 +441,10 @@ def stats():
     t = q("SELECT COUNT(*) total, COALESCE(SUM(done),0) done FROM tasks WHERE user_id=? AND day=?", (uid, day), one=True)
     qz = q("SELECT COUNT(*) n, COALESCE(SUM(score),0) s, COALESCE(SUM(total),0) t FROM quiz_results WHERE user_id=?", (uid,), one=True)
     recent = q("""SELECT text FROM (
-        SELECT 'Chat: '||title AS text, created_at FROM conversations WHERE user_id=?1
-        UNION ALL SELECT 'Note: '||title, created_at FROM notes WHERE user_id=?1
-        UNION ALL SELECT 'Quiz: '||topic||' ('||score||'/'||total||')', created_at FROM quiz_results WHERE user_id=?1)
-        ORDER BY created_at DESC LIMIT 6""", (uid,))
+        SELECT 'Chat: '||title AS text, created_at FROM conversations WHERE user_id=?
+        UNION ALL SELECT 'Note: '||title, created_at FROM notes WHERE user_id=?
+        UNION ALL SELECT 'Quiz: '||topic||' ('||CAST(score AS TEXT)||'/'||CAST(total AS TEXT)||')', created_at FROM quiz_results WHERE user_id=?) AS activity
+        ORDER BY created_at DESC LIMIT 6""", (uid, uid, uid))
     return jsonify(tasks_total=t["total"], tasks_done=t["done"], quizzes=qz["n"], quiz_avg=round(100 * qz["s"] / qz["t"]) if qz["t"] else None,
                    notes=q("SELECT COUNT(*) n FROM notes WHERE user_id=?", (uid,), one=True)["n"],
                    goal=q("SELECT goal FROM users WHERE id=?", (uid,), one=True)["goal"], recent=[r["text"] for r in recent])
@@ -555,7 +540,7 @@ def friends():
             return jsonify(error="Enter your friend's name."), 400
         fid = x("INSERT INTO friends(user_id,name,contact,channel) VALUES(?,?,?,?)", (uid, name, contact, channel))
         return jsonify(id=fid, name=name, contact=contact, channel=channel)
-    return jsonify(q("SELECT id,name,contact,channel FROM friends WHERE user_id=? ORDER BY name COLLATE NOCASE", (uid,)))
+    return jsonify(q("SELECT id,name,contact,channel FROM friends WHERE user_id=? ORDER BY LOWER(name)", (uid,)))
 
 
 @app.route("/api/friends/<int:fid>", methods=["DELETE"])
