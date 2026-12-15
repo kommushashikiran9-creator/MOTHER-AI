@@ -1,3 +1,4 @@
+import base64
 import collections
 import functools
 import hashlib
@@ -17,12 +18,27 @@ from werkzeug.security import check_password_hash, generate_password_hash
 from database import get_db, init_db
 
 load_dotenv(override=True)
-app = Flask(__name__)
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+IS_VERCEL = bool(os.getenv("VERCEL"))
+app = Flask(
+    __name__,
+    template_folder=os.path.join(BASE_DIR, "templates"),
+    static_folder=os.path.join(BASE_DIR, "static"),
+)
 app.secret_key = os.getenv("SECRET_KEY") or secrets.token_hex(32)
-app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax", PERMANENT_SESSION_LIFETIME=7 * 86400)
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=IS_VERCEL,
+    PERMANENT_SESSION_LIFETIME=7 * 86400,
+)
 API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash").strip() or "gemini-3.5-flash"
-FALLBACK_MODELS = ("gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-flash-latest")
+MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+FALLBACK_MODELS = ("gemini-3-flash-preview", "gemini-3.5-flash-lite", "gemini-flash-lite-latest", "gemini-3.5-flash")
+NO_THINK_MODELS = {"gemini-3-flash-preview"}
+HTTP = requests.Session()
+if API_KEY:
+    HTTP.headers.update({"x-goog-api-key": API_KEY, "Connection": "keep-alive"})
 EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 AVATAR_DIR = os.path.join(app.root_path, "static", "images", "avatars")
 AVATAR_PREFIX = "/static/images/avatars/"
@@ -67,36 +83,49 @@ def _gemini_error_msg(r, model_name):
 def gemini(system, contents, json_mode=False):
     if not API_KEY:
         raise AIError("Gemini API key is not set. Add GEMINI_API_KEY to your .env file and restart the server.")
-    body = {"system_instruction": {"parts": [{"text": system}]}, "contents": contents}
-    if json_mode:
-        body["generationConfig"] = {"responseMimeType": "application/json"}
+    base_body = {"system_instruction": {"parts": [{"text": system}]}, "contents": contents}
 
     models = list(dict.fromkeys([MODEL, *FALLBACK_MODELS]))
     r = None
     last_model = MODEL
+    timed_out = False
     for idx, model_name in enumerate(models):
         last_model = model_name
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
-        for attempt in range(2):
+        body = dict(base_body)
+        gen_cfg = {}
+        if json_mode:
+            gen_cfg["responseMimeType"] = "application/json"
+        if model_name in NO_THINK_MODELS:
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+        if gen_cfg:
+            body["generationConfig"] = gen_cfg
+
+        try:
+            r = HTTP.post(url, json=body, timeout=(5, 18))
+        except requests.Timeout:
+            timed_out = True
+            if idx < len(models) - 1:
+                continue
+            raise AIError("Gemini took too long to respond. Please try again.")
+        except requests.RequestException:
+            if idx < len(models) - 1:
+                continue
+            raise AIError("Could not reach Gemini. Check your internet connection.")
+
+        if r.status_code == 200:
             try:
-                r = requests.post(url, headers={"x-goog-api-key": API_KEY}, json=body, timeout=45)
-            except requests.RequestException:
-                if attempt:
-                    raise AIError("Could not reach Gemini. Check your internet connection.")
-                continue
-            if r.status_code == 200:
-                try:
-                    return r.json()["candidates"][0]["content"]["parts"][0]["text"]
-                except (KeyError, IndexError, ValueError):
-                    raise AIError("Gemini returned no answer (it may have been blocked). Try rephrasing.")
-            if r.status_code in (429, 500, 503) and attempt == 0:
-                time.sleep(1)
-                continue
-            break
-        # Retry with a fallback model only on transient capacity/server errors (not auth errors)
-        if r is not None and r.status_code in (429, 500, 503) and idx < len(models) - 1:
+                return r.json()["candidates"][0]["content"]["parts"][0]["text"]
+            except (KeyError, IndexError, ValueError):
+                raise AIError("Gemini returned no answer (it may have been blocked). Try rephrasing.")
+
+        # Switch immediately to the next fallback model on transient errors or unavailable model
+        if r.status_code in (404, 429, 500, 503) and idx < len(models) - 1:
             continue
         break
+
+    if r is None:
+        raise AIError("Gemini took too long to respond. Please try again." if timed_out else "Could not reach Gemini.")
     raise AIError(_gemini_error_msg(r, last_model))
 
 
@@ -258,7 +287,7 @@ def chat():
     if cid:
         if not q("SELECT id FROM conversations WHERE id=? AND user_id=? AND feature=?", (cid, uid, feat), one=True):
             return jsonify(error="Conversation not found."), 404
-        hist = q("SELECT role,content FROM messages WHERE conv_id=? ORDER BY id DESC LIMIT 20", (cid,))[::-1]
+        hist = q("SELECT role,content FROM messages WHERE conv_id=? ORDER BY id DESC LIMIT 12", (cid,))[::-1]
     contents = [{"role": m["role"], "parts": [{"text": m["content"]}]} for m in hist] + [{"role": "user", "parts": [{"text": msg}]}]
     u = q("SELECT name,goal FROM users WHERE id=?", (uid,), one=True)
     ctx = f" The user's name is {u['name']}." + (f" Their goal: {u['goal']}." if u["goal"] else "")
@@ -498,13 +527,17 @@ def profile_avatar():
     if not ext:
         return jsonify(error="Only PNG, JPG, GIF, or WEBP images are supported."), 400
 
-    os.makedirs(AVATAR_DIR, exist_ok=True)
-    filename = f"{uid}_{secrets.token_hex(8)}.{ext}"
-    with open(os.path.join(AVATAR_DIR, filename), "wb") as out:
-        out.write(data)
-    if u and u["avatar"]:
-        remove_avatar_file(u["avatar"])
-    avatar_url = AVATAR_PREFIX + filename
+    if IS_VERCEL:
+        mime = "jpeg" if ext == "jpg" else ext
+        avatar_url = f"data:image/{mime};base64,{base64.b64encode(data).decode('ascii')}"
+    else:
+        os.makedirs(AVATAR_DIR, exist_ok=True)
+        filename = f"{uid}_{secrets.token_hex(8)}.{ext}"
+        with open(os.path.join(AVATAR_DIR, filename), "wb") as out:
+            out.write(data)
+        if u and u["avatar"]:
+            remove_avatar_file(u["avatar"])
+        avatar_url = AVATAR_PREFIX + filename
     x("UPDATE users SET avatar=? WHERE id=?", (avatar_url, uid))
     return jsonify(avatar=avatar_url)
 

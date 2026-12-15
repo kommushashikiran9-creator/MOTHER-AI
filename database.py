@@ -1,7 +1,13 @@
 import os
 import sqlite3
+import tempfile
 
-DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "database", "mother_ai.db")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = (
+    os.path.join(tempfile.gettempdir(), "mother_ai.db")
+    if os.getenv("VERCEL")
+    else os.path.join(BASE_DIR, "database", "mother_ai.db")
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT UNIQUE NOT NULL,
@@ -36,7 +42,10 @@ def get_db():
 def init_db():
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
     conn = get_db()
-    conn.execute("PRAGMA journal_mode=WAL")
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+    except sqlite3.OperationalError:
+        pass
     conn.executescript(SCHEMA)
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
     if "avatar" not in cols:
