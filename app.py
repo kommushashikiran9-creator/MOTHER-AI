@@ -8,10 +8,12 @@ import re
 import secrets
 import time
 from datetime import date
+from urllib.parse import urlencode
 
 import requests
 from dotenv import load_dotenv
 from flask import Flask, abort, jsonify, redirect, render_template, request, session, url_for
+from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 
 load_dotenv(override=True)
@@ -24,6 +26,7 @@ app = Flask(
     template_folder=os.path.join(BASE_DIR, "templates"),
     static_folder=os.path.join(BASE_DIR, "static"),
 )
+app.wsgi_app = ProxyFix(app.wsgi_app, x_proto=1, x_host=1)
 app.secret_key = os.getenv("SECRET_KEY") or secrets.token_hex(32)
 app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
@@ -203,7 +206,7 @@ def register():
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
-    err = None
+    err = session.pop("auth_err", None)
     if request.method == "POST":
         if limited("ip" + str(request.remote_addr), 10):
             return render_template("login.html", mode="login", error="Too many attempts. Wait a minute."), 429
@@ -215,6 +218,161 @@ def login():
             return redirect(url_for("dashboard"))
         err = "Incorrect email or password."
     return render_template("login.html", mode="login", error=err)
+
+
+OAUTH_PROVIDERS = {
+    "google": {
+        "label": "Google",
+        "id_env": "GOOGLE_CLIENT_ID",
+        "secret_env": "GOOGLE_CLIENT_SECRET",
+        "auth_url": "https://accounts.google.com/o/oauth2/v2/auth",
+        "token_url": "https://oauth2.googleapis.com/token",
+        "scope": "openid email profile",
+        "userinfo_url": "https://openidconnect.googleapis.com/v1/userinfo",
+    },
+    "github": {
+        "label": "GitHub",
+        "id_env": "GITHUB_CLIENT_ID",
+        "secret_env": "GITHUB_CLIENT_SECRET",
+        "auth_url": "https://github.com/login/oauth/authorize",
+        "token_url": "https://github.com/login/oauth/access_token",
+        "scope": "read:user user:email",
+        "userinfo_url": "https://api.github.com/user",
+    },
+    "microsoft": {
+        "label": "Microsoft",
+        "id_env": "MICROSOFT_CLIENT_ID",
+        "secret_env": "MICROSOFT_CLIENT_SECRET",
+        "auth_url": "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+        "token_url": "https://login.microsoftonline.com/common/oauth2/v2.0/token",
+        "scope": "openid email profile User.Read",
+        "userinfo_url": "https://graph.microsoft.com/oidc/userinfo",
+    },
+}
+
+
+def _oauth_fail(msg):
+    session["auth_err"] = msg
+    return redirect(url_for("login"))
+
+
+def _fetch_oauth_profile(provider, cfg, token):
+    """Fetch (email, name, avatar_url) from an OAuth provider."""
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+    u_resp = requests.get(cfg["userinfo_url"], headers=headers, timeout=15)
+    if u_resp.status_code != 200:
+        return None, None, ""
+    info = u_resp.json()
+    avatar_url = ""
+    if provider == "google":
+        if info.get("email_verified") is False:
+            return None, None, ""
+        email = (info.get("email") or "").strip().lower()
+        name = clean(info.get("name") or email.split("@")[0], 60)
+        pic = info.get("picture") or ""
+        if pic.startswith("https://"):
+            avatar_url = pic
+        return email, name, avatar_url
+    if provider == "github":
+        email = ""
+        e_resp = requests.get("https://api.github.com/user/emails", headers=headers, timeout=15)
+        if e_resp.status_code == 200:
+            emails = e_resp.json() or []
+            picked = next((e for e in emails if e.get("primary") and e.get("verified")), None) or next(
+                (e for e in emails if e.get("verified")), None
+            )
+            if picked:
+                email = (picked.get("email") or "").strip().lower()
+        if not email:
+            email = (info.get("email") or "").strip().lower()
+        name = clean(info.get("name") or info.get("login") or email.split("@")[0], 60)
+        pic = info.get("avatar_url") or ""
+        if pic.startswith("https://"):
+            avatar_url = pic
+        return email, name, avatar_url
+    email = (info.get("email") or info.get("preferred_username") or "").strip().lower()
+    name = clean(info.get("name") or email.split("@")[0], 60)
+    return email, name, ""
+
+
+@app.route("/auth/<provider>")
+def oauth_start(provider):
+    cfg = OAUTH_PROVIDERS.get(provider)
+    if not cfg:
+        abort(404)
+    cid = os.getenv(cfg["id_env"], "").strip()
+    csec = os.getenv(cfg["secret_env"], "").strip()
+    if not cid or not csec:
+        return _oauth_fail(f"{cfg['label']} sign-in is not configured yet. Add {cfg['id_env']} and {cfg['secret_env']} to your environment variables.")
+    state = secrets.token_urlsafe(24)
+    session["oauth_state"] = state
+    session["oauth_provider"] = provider
+    params = {
+        "client_id": cid,
+        "redirect_uri": url_for("oauth_callback", provider=provider, _external=True),
+        "response_type": "code",
+        "scope": cfg["scope"],
+        "state": state,
+    }
+    if provider == "google":
+        params["prompt"] = "select_account"
+    return redirect(f"{cfg['auth_url']}?{urlencode(params)}")
+
+
+@app.route("/auth/<provider>/callback")
+def oauth_callback(provider):
+    cfg = OAUTH_PROVIDERS.get(provider)
+    if not cfg:
+        abort(404)
+    if request.args.get("error"):
+        return _oauth_fail(f"{cfg['label']} sign-in was cancelled or denied.")
+    state = request.args.get("state", "")
+    expected = session.pop("oauth_state", None)
+    expected_prov = session.pop("oauth_provider", None)
+    if not state or not expected or not secrets.compare_digest(state, expected) or expected_prov != provider:
+        return _oauth_fail("Invalid sign-in session. Please try again.")
+    code = request.args.get("code", "")
+    cid = os.getenv(cfg["id_env"], "").strip()
+    csec = os.getenv(cfg["secret_env"], "").strip()
+    if not code or not cid or not csec:
+        return _oauth_fail(f"{cfg['label']} sign-in could not be completed.")
+
+    try:
+        tok_resp = requests.post(
+            cfg["token_url"],
+            headers={"Accept": "application/json"},
+            data={
+                "client_id": cid,
+                "client_secret": csec,
+                "code": code,
+                "redirect_uri": url_for("oauth_callback", provider=provider, _external=True),
+                "grant_type": "authorization_code",
+            },
+            timeout=15,
+        )
+        token = tok_resp.json().get("access_token") if tok_resp.status_code == 200 else None
+        if not token:
+            return _oauth_fail(f"Could not verify {cfg['label']} token. Please try again.")
+        email, name, avatar_url = _fetch_oauth_profile(provider, cfg, token)
+    except requests.RequestException:
+        return _oauth_fail(f"Could not reach {cfg['label']}. Please try again.")
+
+    if not email or not EMAIL.match(email):
+        return _oauth_fail(f"No verified email address was returned by {cfg['label']}.")
+
+    u = q("SELECT id,avatar FROM users WHERE email=?", (email,), one=True)
+    if u:
+        uid = u["id"]
+        if avatar_url and not u["avatar"]:
+            x("UPDATE users SET avatar=? WHERE id=?", (avatar_url, uid))
+    else:
+        pw_hash = generate_password_hash(secrets.token_urlsafe(32))
+        uid = x("INSERT INTO users(name,email,password_hash,avatar) VALUES(?,?,?,?)", (name or "User", email, pw_hash, avatar_url))
+
+    session.clear()
+    session["uid"] = uid
+    session.permanent = True
+    return redirect(url_for("dashboard"))
 
 
 @app.route("/logout", methods=["POST"])
