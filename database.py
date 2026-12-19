@@ -1,3 +1,4 @@
+from flask import g, has_request_context
 import os
 import sqlite3
 import tempfile
@@ -77,13 +78,28 @@ def _pg_sql(sql):
     return sql.replace("?", "%s")
 
 
-def get_db():
+def _connect():
     if USE_PG:
-        return psycopg.connect(DATABASE_URL, row_factory=dict_row)
+        return psycopg.connect(DATABASE_URL, row_factory=dict_row, autocommit=True)
     conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
+
+
+def get_db():
+    if USE_PG and has_request_context():
+        db = g.get("_db")
+        if db is None or db.closed:
+            db = g._db = _connect()
+        return db
+    return _connect()
+
+
+def _release(db):
+    # Keep the connection open for the rest of the request on Postgres
+    if not (USE_PG and has_request_context()):
+        db.close()
 
 
 def q(sql, args=(), one=False):
@@ -97,7 +113,7 @@ def q(sql, args=(), one=False):
             rows = [dict(r) for r in db.execute(sql, args).fetchall()]
         return (rows[0] if rows else None) if one else rows
     finally:
-        db.close()
+        _release(db)
 
 
 def x(sql, args=()):
@@ -121,7 +137,7 @@ def x(sql, args=()):
         db.commit()
         return cur.lastrowid
     finally:
-        db.close()
+        _release(db)
 
 
 def init_db():

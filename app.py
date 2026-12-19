@@ -12,7 +12,7 @@ from urllib.parse import urlencode
 
 import requests
 from dotenv import load_dotenv
-from flask import Flask, abort, jsonify, redirect, render_template, request, session, url_for
+from flask import Flask, abort, g, jsonify, redirect, render_template, request, session, url_for
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 
@@ -34,6 +34,11 @@ app.config.update(
     SESSION_COOKIE_SECURE=IS_VERCEL,
     PERMANENT_SESSION_LIFETIME=7 * 86400,
 )
+@app.teardown_appcontext
+def close_db(exc):
+    db = g.pop("_db", None)
+    if db is not None:
+        db.close()
 API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
 FALLBACK_MODELS = ("gemini-3-flash-preview", "gemini-3.5-flash-lite", "gemini-flash-lite-latest", "gemini-3.5-flash")
@@ -757,6 +762,8 @@ def delete_account():
     return jsonify(ok=True)
 
 
-init_db()
+if os.getenv("SKIP_INIT_DB") != "1":
+    init_db()
+
 if __name__ == "__main__":
     app.run(host="127.0.0.1", port=5000, debug=False)
