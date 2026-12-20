@@ -4,8 +4,10 @@
   const isNative = !!(window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform());
   const nativeSR = !isNative ? null : ((window.Capacitor.Plugins && window.Capacitor.Plugins.SpeechRecognition) ||
     (window.Capacitor.registerPlugin ? window.Capacitor.registerPlugin('SpeechRecognition') : null));
+  const nativeTTS = !isNative ? null : ((window.Capacitor.Plugins && window.Capacitor.Plugins.TextToSpeech) ||
+    (window.Capacitor.registerPlugin ? window.Capacitor.registerPlugin('TextToSpeech') : null));
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition, synth = window.speechSynthesis;
-  let rec = null, state = 'idle', cid = null, ui = {}, pendingSend = null, savedFriends = [];
+  let speakToken = 0, rec = null, state = 'idle', cid = null, ui = {}, pendingSend = null, savedFriends = [];
   const LABEL = { idle: 'Tap the microphone and talk to me.', listening: '🎙️ Listening…', thinking: 'Thinking…', speaking: '🔊 Speaking…' };
 
   const SITES = {
@@ -72,7 +74,52 @@
     ui.log.scrollTop = ui.log.scrollHeight;
   }
 
+  let ttsLang = null;
+  async function pickTtsLang() {
+    if (ttsLang) return ttsLang;
+    for (const l of ['en-IN', 'en-US', 'en-GB', 'en']) {
+      try { const r = await nativeTTS.isLanguageSupported({ lang: l }); if (r && r.supported) return (ttsLang = l); } catch (e) {}
+    }
+    return (ttsLang = 'en-US');
+  }
+
+  async function nativeSpeak(text) {
+    const clean = text.replace(/[*_`#]/g, '').replace(/\s+/g, ' ').trim();
+    if (!clean) return set('idle');
+    const chunks = clean.match(/[^.!?]+[.!?]*/g) || [clean];
+    const parts = []; let cur = '';
+    chunks.forEach(c => { if ((cur + c).length > 700) { if (cur) parts.push(cur); cur = c; } else cur += c; });
+    if (cur) parts.push(cur);
+    const my = ++speakToken;
+    set('speaking');
+    try {
+      await nativeTTS.stop().catch(() => {});
+      const lang = await pickTtsLang();
+      for (const part of parts) {
+        if (my !== speakToken) return;                 // cancelled or replaced
+        await nativeTTS.speak({
+          text: part.trim(), lang,
+          rate: +(localStorage.getItem('vrate') || 1),
+          pitch: +(localStorage.getItem('vpitch') || 1),
+          volume: 1.0, queueStrategy: 0
+        });
+      }
+    } catch (e) {
+      console.error('TTS error:', e);
+      if (my === speakToken) set('idle', 'Voice error: ' + ((e && (e.message || e.errorMessage)) || e) + '. Check Settings > Text-to-speech.');
+      return;
+    }
+    if (my === speakToken && state === 'speaking') set('idle');
+  }
+
+  function cancelSpeech() {
+    speakToken++;
+    if (nativeTTS) { try { nativeTTS.stop(); } catch (e) {} }
+    if (synth) synth.cancel();
+  }
+
   function speak(text) {
+    if (nativeTTS) return nativeSpeak(text);
     if (!synth) return set('idle');
     synth.cancel();
     const parts = text.replace(/[*_`#]/g, '').match(/[^.!?\n]+[.!?]*/g) || [text], voices = synth.getVoices();
@@ -284,7 +331,7 @@
   }
 
   function stopAll() {
-    if (synth) synth.cancel();
+    cancelSpeech();
     if (rec) { try { rec.abort(); } catch (e) {} rec = null; }
     if (nativeSR) { try { nativeSR.stop(); } catch (e) {} }
     pendingSend = null;
@@ -305,7 +352,7 @@
       let p = await nativeSR.checkPermissions();
       if (p.speechRecognition !== 'granted') p = await nativeSR.requestPermissions();
       if (p.speechRecognition !== 'granted') { set('idle', 'Microphone permission denied. Enable it in Settings > Apps > Mother-AI.'); return; }
-      if (synth) synth.cancel();
+      cancelSpeech();
       handles.push(await nativeSR.addListener('partialResults', d => { if (d && d.matches && d.matches[0]) last = d.matches[0]; }));
       handles.push(await nativeSR.addListener('listeningState', d => { if (d && d.status === 'stopped') done(); }));
       set('listening');
@@ -347,7 +394,8 @@
         <p class="mut" id="vstatus"></p>
         <button class="mic" id="vmic" aria-label="Talk to Mother">🎙️</button>
         <div class="waves" id="vwaves"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
-        <button class="btn ghost sm" id="vstop" disabled>Stop speaking</button>
+        <div class="row" style="justify-content:center"><button class="btn ghost sm" id="vstop" disabled>Stop speaking</button><button type="button" class="btn ghost sm" id="vtest">🔊 Test voice</button></div>
+        <p class="mut hint" id="veng"></p>
         <div class="msgs" id="vlog" style="width:100%;text-align:left"></div>
         <form id="vform" class="row" style="width:100%">
           <input id="vin" style="flex:1" maxlength="500" placeholder="Or type here…" autocomplete="off">
@@ -358,7 +406,9 @@
     cid = null; pendingSend = null;
     set('idle');
     ui.mic.onclick = listen;
-    ui.stop.onclick = () => { if (synth) synth.cancel(); set('idle'); };
+    ui.stop.onclick = () => { cancelSpeech(); set('idle'); };
+    $('#vtest', el).onclick = () => speak('Hello, I am Mother. Can you hear me?');
+    $('#veng', el).textContent = 'Voice: ' + (nativeTTS ? 'phone speech engine' : synth ? 'browser speech' : 'not available') + (nativeSR ? ' | Mic: phone' : '');
     $('#vform', el).onsubmit = e => {
       e.preventDefault();
       const i = $('#vin', el), t = i.value.trim();
