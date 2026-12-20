@@ -1,0 +1,28 @@
+{
+  "name": "mother-ai",
+  "version": "1.1.0",
+  "description": "MOTHER AI: Flask web app wrapped as an Android app with Capacitor (native voice).",
+  "private": true,
+  "scripts": {
+    "android:add": "cap add android",
+    "android:perms": "node scripts/add-android-permissions.js",
+    "android:sync": "cap sync android",
+    "android:open": "cap open android"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kommushashikiran9-creator/MOTHER-AI.git"
+  },
+  "license": "ISC",
+  "bugs": { "url": "https://github.com/kommushashikiran9-creator/MOTHER-AI/issues" },
+  "homepage": "https://github.com/kommushashikiran9-creator/MOTHER-AI#readme",
+  "dependencies": {
+    "@capacitor-community/speech-recognition": "^9.0.0",
+    "@capacitor-community/text-to-speech": "^9.0.0",
+    "@capacitor/android": "^9.2.0",
+    "@capacitor/core": "^9.2.0"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^9.2.0"
+  }
+}

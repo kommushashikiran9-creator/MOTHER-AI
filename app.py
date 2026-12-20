@@ -39,6 +39,22 @@ def close_db(exc):
     db = g.pop("_db", None)
     if db is not None:
         db.close()
+
+
+NATIVE_VOICE_TAG = '<script src="/static/native-voice.js?v=2"></script>'
+
+
+@app.after_request
+def add_native_voice(resp):
+    """Inject the Android-app voice bridge into every HTML page and allow mic use."""
+    resp.headers.setdefault("Permissions-Policy", "microphone=(self), camera=()")
+    if resp.status_code == 200 and resp.mimetype == "text/html" and not resp.direct_passthrough:
+        html = resp.get_data(as_text=True)
+        if "native-voice.js" not in html:
+            new = re.sub(r"(<head[^>]*>)", lambda m: m.group(1) + NATIVE_VOICE_TAG, html, count=1, flags=re.I)
+            if new != html:
+                resp.set_data(new)
+    return resp
 API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
 FALLBACK_MODELS = ("gemini-3-flash-preview", "gemini-3.5-flash-lite", "gemini-flash-lite-latest", "gemini-3.5-flash")

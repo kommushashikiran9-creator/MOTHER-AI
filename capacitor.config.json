@@ -1,0 +1,12 @@
+{
+  "appId": "com.motherai.app",
+  "appName": "Mother-AI",
+  "webDir": "www",
+  "server": {
+    "url": "https://mother-ai.vercel.app/",
+    "cleartext": false
+  },
+  "android": {
+    "allowMixedContent": false
+  }
+}

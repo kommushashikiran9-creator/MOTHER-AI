@@ -1,5 +1,9 @@
 // Mother Voice Assistant: Web Speech API (recognition + synthesis) with voice actions & text fallback
 (function () {
+  // Native Android speech (Capacitor plugin). Falls back to the browser API on the web.
+  const isNative = !!(window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform());
+  const nativeSR = !isNative ? null : ((window.Capacitor.Plugins && window.Capacitor.Plugins.SpeechRecognition) ||
+    (window.Capacitor.registerPlugin ? window.Capacitor.registerPlugin('SpeechRecognition') : null));
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition, synth = window.speechSynthesis;
   let rec = null, state = 'idle', cid = null, ui = {}, pendingSend = null, savedFriends = [];
   const LABEL = { idle: 'Tap the microphone and talk to me.', listening: '🎙️ Listening…', thinking: 'Thinking…', speaking: '🔊 Speaking…' };
@@ -279,79 +283,89 @@
     }
   }
 
-  function listen() {
-    if (!SR) return toast('Speech recognition is not supported here. Use Chrome or Edge, or type below.');
+  function stopAll() {
+    if (synth) synth.cancel();
+    if (rec) { try { rec.abort(); } catch (e) {} rec = null; }
+    if (nativeSR) { try { nativeSR.stop(); } catch (e) {} }
+    pendingSend = null;
+    set('idle');
+  }
+
+  async function nativeListen() {
+    let finished = false, last = '', handles = [];
+    const cleanup = () => { handles.forEach(h => { try { h.remove(); } catch (e) {} }); handles = []; };
+    const done = () => {
+      if (finished) return;
+      finished = true; cleanup();
+      if (last) handle(last); else set('idle', 'I did not hear anything. Tap the mic and try again.');
+    };
+    try {
+      const av = await nativeSR.available();
+      if (!av.available) { set('idle', 'Speech service missing. Install or enable the Google app.'); return; }
+      let p = await nativeSR.checkPermissions();
+      if (p.speechRecognition !== 'granted') p = await nativeSR.requestPermissions();
+      if (p.speechRecognition !== 'granted') { set('idle', 'Microphone permission denied. Enable it in Settings > Apps > Mother-AI.'); return; }
+      if (synth) synth.cancel();
+      handles.push(await nativeSR.addListener('partialResults', d => { if (d && d.matches && d.matches[0]) last = d.matches[0]; }));
+      handles.push(await nativeSR.addListener('listeningState', d => { if (d && d.status === 'stopped') done(); }));
+      set('listening');
+      await nativeSR.start({ language: 'en-IN', maxResults: 1, partialResults: true, popup: false });
+      // safety: stop after 15s if the recognizer never ends
+      setTimeout(() => { if (!finished) { nativeSR.stop().catch(() => {}); setTimeout(done, 500); } }, 15000);
+    } catch (e) {
+      cleanup();
+      console.error('Speech error:', e);
+      set('idle', 'Microphone error: ' + ((e && e.message) || e));
+    }
+  }
+
+  async function listen() {
+    if (state === 'listening') {            // second tap = stop and send what was heard
+      if (nativeSR) { nativeSR.stop().catch(() => {}); } else if (rec) { try { rec.stop(); } catch (e) {} }
+      return;
+    }
+    if (nativeSR) return nativeListen();
+    if (!SR) { toast('Speech recognition is unavailable. Type below.'); return; }
     if (synth) synth.cancel();
     rec = new SR();
-    rec.lang = 'en-US';
+    rec.lang = 'en-IN';
     rec.interimResults = false;
     rec.maxAlternatives = 1;
     let got = false;
     rec.onresult = e => { got = true; handle(e.results[0][0].transcript); };
-    rec.onerror = e => {
-      const m = {
-        'not-allowed': 'Microphone access is blocked. Allow it in your browser settings, or type below.',
-        'service-not-allowed': 'Microphone access is blocked.',
-        'no-speech': "I didn't hear anything. Tap the mic and try again.",
-        'audio-capture': 'No microphone found.',
-        'network': 'Speech service needs an internet connection.'
-      };
-      got = true;
-      set('idle', m[e.error] || 'Voice error. Try again or type below.');
-    };
+    rec.onerror = e => { got = true; set('idle', 'Microphone error: ' + e.error); };
     rec.onend = () => { if (state === 'listening' && !got) set('idle'); };
     try { rec.start(); set('listening'); } catch (e) { set('idle'); }
   }
 
-  window.voiceStop = () => {
-    try { rec && rec.abort(); } catch (e) {}
-    if (synth) synth.cancel();
-    state = 'idle';
-    pendingSend = null;
-  };
+  window.voiceStop = stopAll;
 
   views.voice = async el => {
     el.innerHTML = `
-      <div class="stack">
-        <div class="card voice-card">
-          <h2>🎙️ Mother Voice Assistant</h2>
-          <p class="mut">${SR ? 'Voice works best in Chrome or Edge. Recognition uses your browser’s speech service.' : 'Your browser does not support speech recognition. Type your message below instead.'}</p>
-          <button class="mic" id="mic" aria-label="Start or stop listening">🎙️</button>
-          <div class="waves" id="wv"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
-          <p id="st" aria-live="polite"></p>
-          <p class="mut hint">Try saying: "Open YouTube", "Open WhatsApp and send message hi", or "Send message to Rahul hello"</p>
-          <div class="row" style="justify-content:center">
-            <button class="btn ghost sm" id="sp">⏹ Stop speaking</button>
-            <button class="btn ghost sm" id="nw">New conversation</button>
-          </div>
-        </div>
-
-        <div class="card stack-sm">
-          <h3>Conversation</h3>
-          <div class="msgs" id="lg"></div>
-          <form id="tf" class="row">
-            <input id="ti" style="flex:1" maxlength="1000" placeholder="Or type a command / message here…" autocomplete="off">
-            <button class="btn">Send</button>
-          </form>
-        </div>
+      <div class="card voice-card">
+        <h2>🎙️ Voice Assistant</h2>
+        <p class="mut" id="vstatus"></p>
+        <button class="mic" id="vmic" aria-label="Talk to Mother">🎙️</button>
+        <div class="waves" id="vwaves"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+        <button class="btn ghost sm" id="vstop" disabled>Stop speaking</button>
+        <div class="msgs" id="vlog" style="width:100%;text-align:left"></div>
+        <form id="vform" class="row" style="width:100%">
+          <input id="vin" style="flex:1" maxlength="500" placeholder="Or type here…" autocomplete="off">
+          <button class="btn">Send</button>
+        </form>
       </div>`;
-    ui = { mic: $('#mic', el), waves: $('#wv', el), status: $('#st', el), stop: $('#sp', el), log: $('#lg', el) };
-    ui.mic.onclick = () => state === 'listening' ? rec.stop() : state === 'idle' ? listen() : null;
-    ui.stop.onclick = () => { if (synth) synth.cancel(); set('idle'); };
-    $('#nw', el).onclick = () => { cid = null; pendingSend = null; ui.log.innerHTML = ''; set('idle'); };
-    $('#tf', el).onsubmit = e => {
-      e.preventDefault();
-      const i = $('#ti', el);
-      const t = i.value;
-      i.value = '';
-      if (state === 'idle') handle(t);
-    };
+    ui = { status: $('#vstatus', el), mic: $('#vmic', el), waves: $('#vwaves', el), stop: $('#vstop', el), log: $('#vlog', el) };
+    cid = null; pendingSend = null;
     set('idle');
-    api('/api/friends').then(f => { savedFriends = f; }).catch(() => {});
-    const c = await api('/api/conversations?feature=voice');
-    if (c.length) {
-      cid = c[0].id;
-      (await api('/api/conversations/' + cid)).forEach(m => addMsg(m.role, m.content));
-    }
+    ui.mic.onclick = listen;
+    ui.stop.onclick = () => { if (synth) synth.cancel(); set('idle'); };
+    $('#vform', el).onsubmit = e => {
+      e.preventDefault();
+      const i = $('#vin', el), t = i.value.trim();
+      i.value = '';
+      if (t) handle(t);
+    };
+    addMsg('model', `Hello ${document.body.dataset.name || ''}! Tap the microphone and talk to me.`);
+    api('/api/friends').then(f => { savedFriends = Array.isArray(f) ? f : []; }).catch(() => {});
   };
 })();
